@@ -14,5 +14,9 @@ export default defineConfig({
         ws: true,
       },
     },
+    watch: {
+      // Ignore files written by agents and server-side code to prevent HMR reloads
+      ignored: ["**/sessions/**", "**/server/**", "**/dist/**", "**/.ignore/**"],
+    },
   },
 });

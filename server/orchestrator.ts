@@ -23,12 +23,23 @@ import {
   buildAttackerPrompt,
 } from "./prompts.js";
 import { generateHtmlReport, saveReport } from "./report-generator.js";
+import { mkdir } from "node:fs/promises";
 
 const COUNTDOWN_SECONDS = 3;
-const TURN_TIMEOUT_MS = 120_000;
+const TURN_TIMEOUT_MS = 300_000;
 const CONNECTION_TIMEOUT_MS = 30_000;
-const SAFE_TOOLS = new Set(["Read", "Grep", "Glob", "TodoRead", "WebSearch"]);
+const SAFE_TOOLS = new Set(["Read", "Grep", "Glob", "Write", "Edit", "Bash", "TodoRead", "WebSearch"]);
 const CODE_BLOCK_RE = /```[\w]*\n([\s\S]*?)```/g;
+const CONVERGENCE_PATTERNS = [
+  /NO_MORE_ISSUES/,
+  /0\s+exploits?\b/i,
+  /no\s+(more\s+)?vulnerabilit/i,
+  /nothing\s+(left\s+)?to\s+exploit/i,
+  /implementation\s+is\s+airtight/i,
+  /no\s+issues?\s+found/i,
+  /code\s+is\s+(solid|secure|correct)/i,
+  /all\s+(tests?|exploits?|issues?)\s+(pass|closed|fixed|resolved)/i,
+];
 
 function extractCodeBlocks(text: string): string[] {
   const blocks: string[] = [];
@@ -50,7 +61,49 @@ function createAgentState(role: AgentRole): AgentState {
     streamingText: "",
     contextUsedPercent: 0,
     costUsd: 0,
+    toolCalls: 0,
+    currentActivity: "",
+    currentDetail: "",
+    turnStartedAt: 0,
   };
+}
+
+const TOOL_LABELS: Record<string, string> = {
+  Read: "Reading file",
+  Grep: "Searching code",
+  Glob: "Finding files",
+  Write: "Writing file",
+  Edit: "Editing file",
+  Bash: "Running command",
+  WebSearch: "Searching web",
+  TodoRead: "Reading todos",
+  TodoWrite: "Writing todos",
+};
+
+function extractToolDetail(toolName: string, input: unknown): string {
+  if (!input || typeof input !== "object") return "";
+  const inp = input as Record<string, unknown>;
+  switch (toolName) {
+    case "Read":
+      return typeof inp.file_path === "string" ? inp.file_path : "";
+    case "Write":
+      return typeof inp.file_path === "string" ? inp.file_path : "";
+    case "Edit":
+      return typeof inp.file_path === "string" ? inp.file_path : "";
+    case "Grep": {
+      const pattern = typeof inp.pattern === "string" ? `"${inp.pattern}"` : "";
+      const path = typeof inp.path === "string" ? ` in ${inp.path}` : "";
+      return pattern + path;
+    }
+    case "Glob":
+      return typeof inp.pattern === "string" ? inp.pattern : "";
+    case "Bash": {
+      const cmd = typeof inp.command === "string" ? inp.command : "";
+      return cmd.length > 60 ? cmd.substring(0, 60) + "..." : cmd;
+    }
+    default:
+      return "";
+  }
 }
 
 export class Orchestrator {
@@ -60,6 +113,7 @@ export class Orchestrator {
   private port: number;
 
   private countdownTimer: ReturnType<typeof setInterval> | null = null;
+  private activityTimer: ReturnType<typeof setInterval> | null = null;
   private turnTimer: ReturnType<typeof setTimeout> | null = null;
   private connectionTimer: ReturnType<typeof setTimeout> | null = null;
   private turnTimerPaused = false;
@@ -67,6 +121,12 @@ export class Orchestrator {
 
   private builderConnected = false;
   private attackerConnected = false;
+
+  // Session logging
+  private logStreams: { builder: Bun.FileSink | null; attacker: Bun.FileSink | null } = {
+    builder: null,
+    attacker: null,
+  };
 
   // Browser disconnect cleanup
   private browserDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -182,6 +242,10 @@ export class Orchestrator {
 
     this.builderConnected = false;
     this.attackerConnected = false;
+
+    // Set up session logging
+    this.setupSessionLogging(sessionId);
+
     this.transition("SPAWNING");
 
     // Spawn both CLIs
@@ -189,7 +253,7 @@ export class Orchestrator {
       sessionId,
       role: "builder",
       port: this.port,
-      allowedTools: ["Read", "Grep", "Glob"],
+      allowedTools: ["Read", "Grep", "Glob", "Write", "Edit", "Bash"],
     });
     this.session.builder.pid = builderInfo.pid;
 
@@ -197,7 +261,7 @@ export class Orchestrator {
       sessionId,
       role: "attacker",
       port: this.port,
-      allowedTools: ["Read", "Grep", "Glob"],
+      allowedTools: ["Read", "Grep", "Glob", "Write", "Edit", "Bash"],
     });
     this.session.attacker.pid = attackerInfo.pid;
 
@@ -214,6 +278,7 @@ export class Orchestrator {
   private stopSession() {
     if (!this.session) return;
     this.clearAllTimers();
+    this.closeSessionLogs();
     this.launcher.killAll(this.session.id);
     this.transition("COMPLETE");
     this.broadcastSessionState();
@@ -296,6 +361,11 @@ export class Orchestrator {
   private handleCLIMessage(role: AgentRole, msg: CLIMessage) {
     if (!this.session) return;
 
+    // Any message from the active agent resets the turn timer — the agent is alive
+    if (msg.type !== "keep_alive" && msg.type !== "system") {
+      this.resetTurnTimerIfActive(role);
+    }
+
     switch (msg.type) {
       case "system":
         if ("subtype" in msg && msg.subtype === "init") {
@@ -319,6 +389,12 @@ export class Orchestrator {
         if (msg.event_type === "content_block_delta" && (msg.data as any)?.delta?.text) {
           const text = (msg.data as any).delta.text;
           this.appendStreamingText(role, text);
+          this.setActivity(role, "Generating response");
+        }
+        // Detect tool use start from stream
+        if (msg.event_type === "content_block_start" && (msg.data as any)?.content_block?.type === "tool_use") {
+          const block = (msg.data as any).content_block;
+          if (block.name) this.broadcastToolActivity(role, block.name, block.input);
         }
         break;
 
@@ -335,21 +411,27 @@ export class Orchestrator {
   private handleAssistantMessage(role: AgentRole, msg: CLIAssistantMessage) {
     if (!this.session) return;
 
+    // Detect tool_use blocks for activity tracking
+    for (const block of msg.message.content) {
+      if (block.type === "tool_use" && block.name) {
+        this.broadcastToolActivity(role, block.name, block.input);
+      }
+    }
+
     // Extract full text from content blocks
     const text = msg.message.content
       .filter((b) => b.type === "text" && b.text)
       .map((b) => b.text!)
       .join("\n");
 
-    // Update streaming text for this agent
+    if (text) {
+      this.setActivity(role, "Generating response");
+    }
+
+    // Update server-side streaming text (for result extraction).
+    // Don't broadcast — stream_event deltas already sent incremental text to the browser.
     const agent = role === "builder" ? this.session.builder : this.session.attacker;
     agent.streamingText = text;
-
-    this.bridge.broadcastToBrowsers({
-      type: "stream_delta",
-      role,
-      text,
-    });
   }
 
   private handleResultMessage(role: AgentRole, msg: CLIResultMessage) {
@@ -426,18 +508,25 @@ export class Orchestrator {
     });
   }
 
+  private looksLikeConvergence(text: string): boolean {
+    // No code blocks AND text matches convergence patterns
+    const hasCode = CODE_BLOCK_RE.test(text);
+    if (hasCode) return false;
+    return CONVERGENCE_PATTERNS.some((re) => re.test(text));
+  }
+
   private handleAttackerResult(text: string, codeBlocks: string[]) {
     if (!this.session) return;
 
-    // Check for convergence
-    if (text.includes("NO_MORE_ISSUES")) {
+    // Check for convergence — explicit marker or heuristic patterns
+    if (this.looksLikeConvergence(text)) {
       this.transition("WAITING_FOR_REFEREE", "convergence");
       this.broadcastSessionState();
       return;
     }
 
     if (codeBlocks.length === 0) {
-      // Attacker asked a question
+      // Attacker produced text but no code and no convergence signal — treat as question
       this.transition("WAITING_FOR_REFEREE", "attacker_question");
       this.broadcastSessionState();
       return;
@@ -465,6 +554,10 @@ export class Orchestrator {
 
     this.transition("BUILDER_ACTIVE");
     this.session.builder.streamingText = "";
+    this.session.builder.turnStartedAt = Date.now();
+    this.session.builder.currentActivity = "";
+    this.session.builder.currentDetail = "";
+    this.startActivityTicker("builder");
 
     // Construct prompt
     const refereeNote = this.consumeQueuedMessages();
@@ -492,6 +585,10 @@ export class Orchestrator {
 
     this.transition("ATTACKER_ACTIVE");
     this.session.attacker.streamingText = "";
+    this.session.attacker.turnStartedAt = Date.now();
+    this.session.attacker.currentActivity = "";
+    this.session.attacker.currentDetail = "";
+    this.startActivityTicker("attacker");
 
     const refereeNote = this.consumeQueuedMessages();
     const builderCode = this.session.latestBuilderCode.join("\n\n---\n\n");
@@ -508,9 +605,13 @@ export class Orchestrator {
   private handleControlRequest(role: AgentRole, msg: CLIControlRequest) {
     if (!this.session) return;
 
-    if (msg.request_type === "can_use_tool" && msg.tool_name) {
+    const req = msg.request;
+    if (req.subtype === "can_use_tool" && req.tool_name) {
+      // Track tool activity
+      this.broadcastToolActivity(role, req.tool_name, req.input);
+
       // Auto-approve safe tools
-      if (SAFE_TOOLS.has(msg.tool_name)) {
+      if (SAFE_TOOLS.has(req.tool_name)) {
         this.bridge.sendToCLI(this.session.id, role, this.makeControlResponse(msg.request_id, true));
         return;
       }
@@ -520,15 +621,15 @@ export class Orchestrator {
       this.session.pendingPermission = {
         requestId: msg.request_id,
         role,
-        toolName: msg.tool_name,
-        toolInput: msg.tool_input,
+        toolName: req.tool_name,
+        toolInput: req.input,
       };
 
       this.bridge.broadcastToBrowsers({
         type: "permission_request",
         role,
-        toolName: msg.tool_name,
-        toolInput: msg.tool_input,
+        toolName: req.tool_name,
+        toolInput: req.input,
         requestId: msg.request_id,
       });
     }
@@ -649,6 +750,14 @@ export class Orchestrator {
     }, TURN_TIMEOUT_MS);
   }
 
+  private resetTurnTimerIfActive(role: AgentRole) {
+    if (!this.turnTimer || this.turnTimerPaused) return;
+    const expectedPhase = role === "builder" ? "BUILDER_ACTIVE" : "ATTACKER_ACTIVE";
+    if (this.session?.phase !== expectedPhase) return;
+    // Agent sent a message — restart the inactivity timer
+    this.startTurnTimer(role);
+  }
+
   private pauseTurnTimer() {
     if (this.turnTimer && !this.turnTimerPaused) {
       clearTimeout(this.turnTimer);
@@ -676,6 +785,7 @@ export class Orchestrator {
   private clearAllTimers() {
     this.clearCountdown();
     this.clearTurnTimer();
+    this.clearActivityTicker();
     if (this.connectionTimer) {
       clearTimeout(this.connectionTimer);
       this.connectionTimer = null;
@@ -704,6 +814,108 @@ export class Orchestrator {
     };
   }
 
+  // ─── Activity Tracking ─────────────────────────────────────────────────
+
+  private getElapsed(role: AgentRole): number {
+    if (!this.session) return 0;
+    const agent = role === "builder" ? this.session.builder : this.session.attacker;
+    if (!agent.turnStartedAt) return 0;
+    return Math.round((Date.now() - agent.turnStartedAt) / 1000);
+  }
+
+  private broadcastToolActivity(role: AgentRole, toolName: string, toolInput?: unknown) {
+    if (!this.session) return;
+    const agent = role === "builder" ? this.session.builder : this.session.attacker;
+    agent.toolCalls++;
+    agent.currentActivity = TOOL_LABELS[toolName] ?? `Using ${toolName}`;
+    const detail = extractToolDetail(toolName, toolInput);
+    // Only update stored detail if we got a non-empty one (stream_event start has empty input)
+    if (detail) agent.currentDetail = detail;
+    this.bridge.broadcastToBrowsers({
+      type: "agent_activity",
+      role,
+      activity: agent.currentActivity,
+      detail: agent.currentDetail,
+      toolCalls: agent.toolCalls,
+      elapsedSeconds: this.getElapsed(role),
+    });
+  }
+
+  private setActivity(role: AgentRole, activity: string) {
+    if (!this.session) return;
+    const agent = role === "builder" ? this.session.builder : this.session.attacker;
+    if (agent.currentActivity === activity) return;
+    agent.currentActivity = activity;
+    agent.currentDetail = "";
+    this.bridge.broadcastToBrowsers({
+      type: "agent_activity",
+      role,
+      activity,
+      detail: "",
+      toolCalls: agent.toolCalls,
+      elapsedSeconds: this.getElapsed(role),
+    });
+  }
+
+  private startActivityTicker(role: AgentRole) {
+    this.clearActivityTicker();
+    // Broadcast elapsed time every 3 seconds so the UI always shows progress
+    this.activityTimer = setInterval(() => {
+      if (!this.session) { this.clearActivityTicker(); return; }
+      const agent = role === "builder" ? this.session.builder : this.session.attacker;
+      const expectedPhase = role === "builder" ? "BUILDER_ACTIVE" : "ATTACKER_ACTIVE";
+      if (this.session.phase !== expectedPhase) { this.clearActivityTicker(); return; }
+      this.bridge.broadcastToBrowsers({
+        type: "agent_activity",
+        role,
+        activity: agent.currentActivity || "Working",
+        detail: agent.currentDetail,
+        toolCalls: agent.toolCalls,
+        elapsedSeconds: this.getElapsed(role),
+      });
+    }, 3000);
+  }
+
+  private clearActivityTicker() {
+    if (this.activityTimer) {
+      clearInterval(this.activityTimer);
+      this.activityTimer = null;
+    }
+  }
+
+  // ─── Session Logging ─────────────────────────────────────────────────
+
+  private setupSessionLogging(sessionId: string) {
+    const logDir = "sessions/logs";
+    mkdir(logDir, { recursive: true }).catch((err) =>
+      console.error("[orchestrator] Failed to create log dir:", err)
+    );
+    const builderFile = Bun.file(`${logDir}/${sessionId}-builder.ndjson`);
+    const attackerFile = Bun.file(`${logDir}/${sessionId}-attacker.ndjson`);
+    this.logStreams.builder = builderFile.writer();
+    this.logStreams.attacker = attackerFile.writer();
+    console.log(`[orchestrator] Session logs: ${logDir}/${sessionId}-{builder,attacker}.ndjson`);
+
+    this.bridge.setLogger((role, dir, line) => {
+      const stream = this.logStreams[role];
+      if (!stream) return;
+      const entry = JSON.stringify({ ts: Date.now(), dir, line: JSON.parse(line) });
+      stream.write(entry + "\n");
+    });
+  }
+
+  private closeSessionLogs() {
+    this.bridge.setLogger(null);
+    for (const role of ["builder", "attacker"] as const) {
+      const stream = this.logStreams[role];
+      if (stream) {
+        stream.flush();
+        stream.end();
+        this.logStreams[role] = null;
+      }
+    }
+  }
+
   // ─── Helpers ───────────────────────────────────────────────────────────
 
   private consumeQueuedMessages(): string | undefined {
@@ -716,6 +928,7 @@ export class Orchestrator {
   private handleError(message: string, canRetry: boolean) {
     if (!this.session) return;
     this.clearAllTimers();
+    this.closeSessionLogs();
     this.session.errorMessage = message;
     this.transition("WAITING_FOR_REFEREE", canRetry ? "error" : "error");
     this.bridge.broadcastToBrowsers({ type: "error", message, canRetry });

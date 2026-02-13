@@ -97,6 +97,10 @@ function handleMessage(msg: SpectatorMessage) {
     case "report_saved":
       store.setReportPath(msg.path);
       break;
+
+    case "agent_activity":
+      store.setAgentActivity(msg.role, msg.activity, msg.detail, msg.toolCalls, msg.elapsedSeconds);
+      break;
   }
 }
 

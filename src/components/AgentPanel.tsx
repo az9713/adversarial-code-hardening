@@ -11,6 +11,7 @@ interface Props {
 export default function AgentPanel({ role }: Props) {
   const session = useAppStore((s) => s.session);
   const streaming = useAppStore((s) => role === "builder" ? s.builderStreaming : s.attackerStreaming);
+  const activity = useAppStore((s) => role === "builder" ? s.builderActivity : s.attackerActivity);
   const scrollRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
 
@@ -48,6 +49,22 @@ export default function AgentPanel({ role }: Props) {
             </span>
           )}
         </div>
+        {/* Activity indicator */}
+        {isActive && (activity.activity || activity.elapsedSeconds > 0) && (
+          <span className="text-xs text-neutral-500 flex items-center gap-1.5">
+            <span className={`inline-block w-1 h-1 rounded-full animate-pulse ${isBuilder ? "bg-blue-400" : "bg-red-400"}`} />
+            {activity.activity || "Working"}
+            {activity.detail && <span className="text-neutral-400">: {activity.detail}</span>}
+            {(activity.toolCalls > 0 || activity.elapsedSeconds > 0) && (
+              <span className="text-neutral-600">
+                ({[
+                  activity.elapsedSeconds > 0 && `${Math.floor(activity.elapsedSeconds / 60)}:${String(activity.elapsedSeconds % 60).padStart(2, "0")}`,
+                  activity.toolCalls > 0 && `${activity.toolCalls} tools`,
+                ].filter(Boolean).join(", ")})
+              </span>
+            )}
+          </span>
+        )}
         <CopyCodeButton role={role} />
       </div>
 

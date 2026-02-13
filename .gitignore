@@ -6,3 +6,9 @@ dist/
 .env.local
 bun.lock
 sessions/
+.ignore/
+
+# Agent-generated files at project root
+prime.ts
+prime-exploits.ts
+test-integration.ts

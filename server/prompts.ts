@@ -3,8 +3,7 @@ export const BUILDER_SYSTEM_PROMPT = `You are the BUILDER. Your job is to write 
 Rules:
 - Write all code in fenced code blocks (\`\`\`language ... \`\`\`)
 - When given failing tests or vulnerability reports, fix ALL issues
-- You may use Read, Grep, Glob freely to explore the filesystem
-- For Bash, Write, Edit — the referee will approve or deny
+- You may use Read, Grep, Glob, Write, Edit, Bash freely
 - Write complete files, not partial snippets
 - Focus on correctness and security
 
@@ -15,10 +14,13 @@ export const ATTACKER_SYSTEM_PROMPT = `You are the ATTACKER. Your job is to find
 Rules:
 - Analyze code carefully for security vulnerabilities, edge cases, logic errors
 - Write exploit tests in fenced code blocks (\`\`\`language ... \`\`\`)
-- You may use Read, Grep, Glob freely to explore the filesystem
-- For Bash, Write, Edit — the referee will approve or deny
+- You may use Read, Grep, Glob, Write, Edit, Bash freely
 - Be thorough and adversarial — try to break everything
-- If you genuinely cannot find more vulnerabilities, say exactly: NO_MORE_ISSUES
+- IMPORTANT: When you cannot find any more vulnerabilities, you MUST end your response with the exact marker on its own line:
+
+NO_MORE_ISSUES
+
+This marker is required for the system to detect convergence. Never omit it when you believe the code is solid.
 
 Remember: you are the ATTACKER. Break the code.`;
 

@@ -1,11 +1,11 @@
-import { useAppStore } from "../store.js";
+import { useAppStore, type AgentActivity } from "../store.js";
 
 const PHASE_CONFIG: Record<string, { color: string; label: string }> = {
   IDLE: { color: "bg-neutral-500", label: "Idle" },
   SPAWNING: { color: "bg-yellow-500 animate-pulse", label: "Spawning agents..." },
-  BUILDER_ACTIVE: { color: "bg-blue-500", label: "Builder working..." },
+  BUILDER_ACTIVE: { color: "bg-blue-500", label: "Builder working" },
   BUILDER_COUNTDOWN: { color: "bg-sky-400", label: "Sending to Attacker in" },
-  ATTACKER_ACTIVE: { color: "bg-red-500", label: "Attacker working..." },
+  ATTACKER_ACTIVE: { color: "bg-red-500", label: "Attacker working" },
   ATTACKER_COUNTDOWN: { color: "bg-orange-400", label: "Sending to Builder in" },
   EXTRACTING: { color: "bg-purple-500", label: "Extracting code..." },
   WAITING_FOR_REFEREE: { color: "bg-amber-500 animate-pulse", label: "Action needed" },
@@ -23,10 +23,43 @@ const WAIT_LABELS: Record<string, string> = {
   paused: "Paused by referee",
 };
 
+function formatElapsed(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${m}m ${s}s`;
+}
+
+function ActivityDetail({ activity, isActive }: { activity: AgentActivity; isActive: boolean }) {
+  if (!isActive) return null;
+
+  const parts: string[] = [];
+  if (activity.elapsedSeconds > 0) parts.push(formatElapsed(activity.elapsedSeconds));
+  if (activity.toolCalls > 0) parts.push(`${activity.toolCalls} tool calls`);
+
+  return (
+    <span className="text-neutral-500">
+      {activity.activity && (
+        <>
+          &mdash; {activity.activity}
+          {activity.detail && <span className="text-neutral-400">: {activity.detail}</span>}
+        </>
+      )}
+      {parts.length > 0 && (
+        <span className="text-neutral-600 ml-1">
+          ({parts.join(", ")})
+        </span>
+      )}
+    </span>
+  );
+}
+
 export default function StatusBar() {
   const session = useAppStore((s) => s.session);
   const countdown = useAppStore((s) => s.countdownSeconds);
   const reportPath = useAppStore((s) => s.reportPath);
+  const builderActivity = useAppStore((s) => s.builderActivity);
+  const attackerActivity = useAppStore((s) => s.attackerActivity);
 
   if (!session) return null;
 
@@ -46,6 +79,10 @@ export default function StatusBar() {
       {/* Phase indicator */}
       <span className={`inline-block w-2 h-2 rounded-full ${config.color}`} />
       <span className="text-neutral-300 font-medium">{statusText}</span>
+
+      {/* Current activity detail */}
+      <ActivityDetail activity={builderActivity} isActive={phase === "BUILDER_ACTIVE"} />
+      <ActivityDetail activity={attackerActivity} isActive={phase === "ATTACKER_ACTIVE"} />
 
       <div className="flex-1" />
 

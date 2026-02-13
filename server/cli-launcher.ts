@@ -53,9 +53,14 @@ export class CLILauncher {
 
     console.log(`[cli-launcher] Spawning ${role} CLI: claude ${args.join(" ")}`);
 
+    // Remove CLAUDECODE from child env — if set, Claude CLI refuses to start
+    // ("cannot be launched inside another Claude Code session").
+    const childEnv = { ...process.env };
+    delete childEnv.CLAUDECODE;
+
     const proc = Bun.spawn(["claude", ...args], {
       cwd: process.cwd(),
-      env: { ...process.env, CLAUDECODE: "1" },
+      env: childEnv,
       stdout: "pipe",
       stderr: "pipe",
     });

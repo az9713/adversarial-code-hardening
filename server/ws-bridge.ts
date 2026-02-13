@@ -12,6 +12,7 @@ import type {
 
 type MessageHandler = (role: AgentRole, msg: CLIMessage) => void;
 type RefereeHandler = (msg: RefereeMessage) => void;
+type LogCallback = (role: AgentRole, dir: "in" | "out", line: string) => void;
 
 export class WSBridge {
   // CLI sockets keyed by "sessionId:role"
@@ -23,6 +24,7 @@ export class WSBridge {
 
   private onCLIMessage: MessageHandler | null = null;
   private onRefereeMessage: RefereeHandler | null = null;
+  private logCallback: LogCallback | null = null;
 
   setHandlers(handlers: {
     onCLIMessage: MessageHandler;
@@ -30,6 +32,10 @@ export class WSBridge {
   }) {
     this.onCLIMessage = handlers.onCLIMessage;
     this.onRefereeMessage = handlers.onRefereeMessage;
+  }
+
+  setLogger(cb: LogCallback | null) {
+    this.logCallback = cb;
   }
 
   // ─── CLI WebSocket Handlers ──────────────────────────────────────────────
@@ -57,6 +63,7 @@ export class WSBridge {
     // NDJSON: split on newlines, parse each line
     const lines = text.split("\n").filter((l) => l.trim());
     for (const line of lines) {
+      this.logCallback?.(data.role, "in", line);
       let msg: CLIMessage;
       try {
         msg = JSON.parse(line);
@@ -113,6 +120,7 @@ export class WSBridge {
     }
 
     try {
+      this.logCallback?.(role, "out", ndjson);
       // NDJSON requires newline delimiter
       ws.send(ndjson + "\n");
     } catch (err) {

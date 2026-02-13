@@ -110,10 +110,14 @@ export interface CLIStreamEvent {
 export interface CLIControlRequest {
   type: "control_request";
   request_id: string;
-  request_type: "can_use_tool" | "interrupt" | string;
-  tool_name?: string;
-  tool_input?: unknown;
-  session_id: string;
+  request: {
+    subtype: "can_use_tool" | "interrupt" | string;
+    tool_name?: string;
+    input?: unknown;
+    tool_use_id?: string;
+    permission_suggestions?: unknown[];
+  };
+  session_id?: string;
 }
 
 export interface CLIKeepAlive {
@@ -166,6 +170,10 @@ export interface AgentState {
   streamingText: string;
   contextUsedPercent: number;
   costUsd: number;
+  toolCalls: number;
+  currentActivity: string;
+  currentDetail: string;
+  turnStartedAt: number;
 }
 
 export interface AgentMessage {
@@ -228,4 +236,5 @@ export type SpectatorMessage =
   | { type: "permission_request"; role: AgentRole; toolName: string; toolInput: unknown; requestId: string }
   | { type: "context_warning"; role: AgentRole; percent: number }
   | { type: "error"; message: string; canRetry: boolean }
-  | { type: "report_saved"; path: string };
+  | { type: "report_saved"; path: string }
+  | { type: "agent_activity"; role: AgentRole; activity: string; detail: string; toolCalls: number; elapsedSeconds: number };

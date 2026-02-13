@@ -8,6 +8,13 @@ import type {
   PendingPermission,
 } from "../server/types.js";
 
+export interface AgentActivity {
+  activity: string;
+  detail: string;
+  toolCalls: number;
+  elapsedSeconds: number;
+}
+
 export interface AppState {
   session: HardenSession | null;
   builderStreaming: string;
@@ -15,6 +22,8 @@ export interface AppState {
   connectionStatus: "disconnected" | "connecting" | "connected";
   countdownSeconds: number;
   reportPath: string | null;
+  builderActivity: AgentActivity;
+  attackerActivity: AgentActivity;
 
   // Actions
   setSession: (session: HardenSession) => void;
@@ -29,6 +38,7 @@ export interface AppState {
   setContextWarning: (role: AgentRole, percent: number) => void;
   setError: (message: string, canRetry: boolean) => void;
   setReportPath: (path: string) => void;
+  setAgentActivity: (role: AgentRole, activity: string, detail: string, toolCalls: number, elapsedSeconds: number) => void;
   clearSession: () => void;
 }
 
@@ -39,6 +49,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   connectionStatus: "disconnected",
   countdownSeconds: 0,
   reportPath: null,
+  builderActivity: { activity: "", detail: "", toolCalls: 0, elapsedSeconds: 0 },
+  attackerActivity: { activity: "", detail: "", toolCalls: 0, elapsedSeconds: 0 },
 
   setSession: (session) =>
     set({
@@ -144,6 +156,15 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setReportPath: (path) => set({ reportPath: path }),
 
+  setAgentActivity: (role, activity, detail, toolCalls, elapsedSeconds) =>
+    set((state) => {
+      if (role === "builder") {
+        return { builderActivity: { activity, detail, toolCalls, elapsedSeconds } };
+      } else {
+        return { attackerActivity: { activity, detail, toolCalls, elapsedSeconds } };
+      }
+    }),
+
   clearSession: () =>
     set({
       session: null,
@@ -151,5 +172,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       attackerStreaming: "",
       countdownSeconds: 0,
       reportPath: null,
+      builderActivity: { activity: "", detail: "", toolCalls: 0, elapsedSeconds: 0 },
+      attackerActivity: { activity: "", detail: "", toolCalls: 0, elapsedSeconds: 0 },
     }),
 }));
